@@ -31,6 +31,7 @@ import argparse
 import ast
 import csv
 import json
+import math
 import operator
 import os
 import random
@@ -49,8 +50,10 @@ WORKERS = 16        # questions answered at the same time
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are an analyst at an equity research desk. Answer from the supplied "
+    "annual-report table and notes. Read the requested row, years, order, and "
+    "units carefully. Use the desk-specific rules below when they are learned. "
+    "Use exact arithmetic and never round intermediate or final results."
 )
 
 # The reply format is added after the instructions on every call.
@@ -67,9 +70,75 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     This simple version makes one call. You may change it, e.g. ask for a
     formula and compute it with calc(formula), the provided calculator.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    system = (instructions + "\n\nUse only the supplied report. Identify the exact "
+              "table cells and apply the desk's formula. Reply with one JSON object "
+              "of the form {\"formula\": \"1+2\"}. The formula "
+              "must contain numeric literals and only +, -, *, /, ** and "
+              "parentheses; use a single number when no arithmetic is needed. "
+              "Treat parenthesized table numbers as negative. Do not write "
+              "round(), units, prose, or a percent sign in the formula. "
+              "Amounts must remain in the table's units; percentages are "
+              "numbers, so 12.5 means 12.5%. Never round.")
+    reply = ask(llm, system, item["report"] + "\n\nQUESTION: " + item["question"])
+    parsed = parse_json(reply)
+    formula = parsed.get("formula")
+    if formula is not None:
+        result = calc(str(formula))
+        if result is not None and math.isfinite(result):
+            return result
+    # A numerical answer is a useful fallback when the model's formula is
+    # malformed. It is still taken only from this question's model reply.
+    result = to_float(parsed.get("answer"))
+    return result if result is not None and math.isfinite(result) else None
+
+
+def _question_kind(question: str) -> str:
+    """The six wording families shared by all desks; never a desk rule."""
+    q = question.lower()
+    if "as a share" in q:
+        return "share"
+    if "by how much" in q:
+        return "by how much"
+    if "average" in q:
+        return "average"
+    if "ratio" in q:
+        return "ratio"
+    if "growth" in q:
+        return "growth"
+    return "change"
+
+
+def _feedback_examples(rows: list[dict], round_number: int) -> str:
+    """Rotate through concise mistakes from every family, with safeguards."""
+    kinds = ("change", "growth", "share", "by how much", "average", "ratio")
+    parts = []
+    for kind in kinds:
+        wrong = [r for r in rows if not r["correct"] and
+                 _question_kind(r["question"]) == kind]
+        right = [r for r in rows if r["correct"] and
+                 _question_kind(r["question"]) == kind]
+        # Short reports let the optimizer compare more independent examples
+        # within its context. Rotation exposes other examples after a reject.
+        wrong.sort(key=lambda r: len(r["report"]))
+        if wrong:
+            offset = (round_number - 1) * 2 % len(wrong)
+            chosen = [wrong[(offset + j) % len(wrong)]
+                      for j in range(min(3, len(wrong)))]
+            parts.append(f"\n[{kind}: analyst mistakes]")
+            parts.extend(mistake_text(r) for r in chosen)
+        if right:
+            right.sort(key=lambda r: len(r["report"]))
+            parts.append(f"\n[{kind}: one behavior that already works]")
+            parts.append(mistake_text(right[0]))
+    return "\n\n".join(parts)
+
+
+def _clean_instructions(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[^\n]*\n?", "", text)
+        text = re.sub(r"\n?```\s*$", "", text)
+    return text.strip()
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -97,8 +166,58 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
     ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    _, learn_rows = score(llm, best, learn)
+    history: list[dict] = [{"round": 0, "check_score": best_check,
+                            "kept": True, "instructions": best}]
+    rejected = 0
+    for round_number in range(1, min(max_rounds, MAX_ROUNDS) + 1):
+        if best_check >= 98 or llm.calls() + len(check) + len(learn) + 10 >= MAX_CALLS:
+            break
+        feedback = _feedback_examples(learn_rows, round_number)
+        optimizer_system = (
+            "You optimize the standing instructions of an equity analyst. "
+            "Infer the desk-wide house style from the analyst's mistakes and "
+            "the desk's correct numerical answers. Write a COMPLETE replacement "
+            "instruction block that another analyst can follow on new tables. "
+            "Give general rules for the six wording families, including precise "
+            "formulas, order of subtraction, denominators and units where the "
+            "evidence supports them. Preserve rules that already work. Do not "
+            "mention particular companies, rows, values, question IDs, or the "
+            "feedback set. Never round intermediate or final answers. "
+            "Output only the new instructions, without explanation or code fences."
+        )
+        optimizer_input = (
+            f"Current instructions (check accuracy {best_check:.1f}%):\n{best}\n\n"
+            f"Feedback from answered questions:\n{feedback}\n\n"
+            "Infer what the desk means by each ambiguous wording. If the "
+            "numbers do not justify a new rule, retain the current one. "
+            "Produce the complete improved instructions now."
+        )
+        candidate = _clean_instructions(ask(llm_creative, optimizer_system,
+                                            optimizer_input))
+        if len(candidate) < 50:
+            history.append({"round": round_number, "check_score": "",
+                            "kept": False, "instructions": candidate})
+            rejected += 1
+            continue
+        candidate_check, _ = score(llm, candidate, check)
+        kept = candidate_check > best_check
+        history.append({"round": round_number, "check_score": candidate_check,
+                        "kept": kept, "instructions": candidate})
+        if kept:
+            best, best_check = candidate, candidate_check
+            _, learn_rows = score(llm, best, learn)
+            rejected = 0
+        else:
+            rejected += 1
+        print(f"  round {round_number}: check {candidate_check:.1f}% "
+              f"({'kept' if kept else 'rejected'}); best {best_check:.1f}%",
+              flush=True)
+        if rejected >= 3 and best_check >= 85:
+            break
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
